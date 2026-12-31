@@ -62,7 +62,13 @@ public class TrayApplicationContext : ApplicationContext
             if (error != null && !_lifetime.IsCancellationRequested)
                 _sync.Post(_ => ReportClipboardFailure($"{peer.Nickname}: {error.Message}"), null);
         });
-        try { _clipboardMonitor = new ClipboardMonitor(BroadcastClipboard, ex => ReportClipboardFailure(ex.Message), echoed: ReportClipboardEcho); }
+        try
+        {
+            _clipboardMonitor = new ClipboardMonitor(BroadcastClipboard, ex => ReportClipboardFailure(ex.Message), echoed: ReportClipboardEcho)
+            {
+                ShareExcelClipboard = _settings.ShareExcelClipboard
+            };
+        }
         catch (Exception ex) { ReportClipboardFailure("클립보드 감시를 시작하지 못했습니다. " + ex.Message); }
         _tray.DoubleClick += (_, _) => ShowPeerList();
         _tray.BalloonTipClicked += (_, _) =>
@@ -175,6 +181,13 @@ public class TrayApplicationContext : ApplicationContext
             ToolTipText = "텍스트·이미지만 자동 공유합니다. 파일·폴더는 보낼 컴퓨터를 지정하세요.",
         };
         menu.Items.Add(_clipboardStatus);
+        var shareExcel = new ToolStripMenuItem("Excel 복사 내용 자동 공유(&E)")
+        {
+            Checked = _settings.ShareExcelClipboard,
+            ToolTipText = "기본값은 꺼짐입니다. 켜면 Excel에서 새로 복사하는 내용도 등록된 컴퓨터에 전달합니다.",
+        };
+        shareExcel.Click += (_, _) => ToggleExcelSharing(shareExcel);
+        menu.Items.Add(shareExcel);
         menu.Items.Add(new ToolStripMenuItem("클립보드 초기화(&C)", null, (_, _) => ClearClipboard())
         {
             ToolTipText = "이 PC의 현재 클립보드를 비웁니다. 다음 복사부터 자동 공유를 계속합니다.",
@@ -190,6 +203,32 @@ public class TrayApplicationContext : ApplicationContext
         menu.Items.Add("IntraDrop 정보(&A)", null, (_, _) => ShowAbout());
         menu.Items.Add("종료(&X)", null, (_, _) => ExitApp());
         return menu;
+    }
+
+    private void ToggleExcelSharing(ToolStripMenuItem item)
+    {
+        string? error = null;
+        lock (_settings.SyncRoot)
+        {
+            _settings.ShareExcelClipboard = !item.Checked;
+            try { SettingsStore.Save(_settings); }
+            catch (Exception ex)
+            {
+                _settings.ShareExcelClipboard = item.Checked;
+                error = ex.Message;
+            }
+        }
+        if (error != null)
+        {
+            MessageBox.Show("Excel 공유 설정을 저장하지 못했습니다.\n" + error, AppInfo.DisplayName,
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        item.Checked = _settings.ShareExcelClipboard;
+        if (_clipboardMonitor != null) _clipboardMonitor.ShareExcelClipboard = item.Checked;
+        Interlocked.Increment(ref _clipboardReceiveVersion);
+        if (!item.Checked) _clipboardBroadcaster.ClearPending();
+        ClipboardLog.Write($"Excel sharing enabled={item.Checked}");
     }
 
     private void BroadcastClipboard(ClipboardContent content)
@@ -249,6 +288,7 @@ public class TrayApplicationContext : ApplicationContext
             {
                 Interlocked.Increment(ref _clipboardResetVersion);
                 _clipboardBroadcaster.ClearPending();
+                ClipboardLog.Write($"clear requested seq={ClipboardReader.SequenceNumber} {ClipboardReader.Describe()}");
                 if (_clipboardMonitor != null) _clipboardMonitor.Clear();
                 else Clipboard.Clear();
                 _clipboardStatus.Text = "클립보드 초기화 완료";
@@ -269,7 +309,7 @@ public class TrayApplicationContext : ApplicationContext
     {
         try
         {
-            ClipboardLog.Write("log opened from the tray menu");
+            ClipboardLog.Write($"log opened from the tray menu {ClipboardReader.Describe()}");
             Process.Start("explorer.exe", "/select,\"" + ClipboardLog.FilePath + "\"");
         }
         catch { }
@@ -291,7 +331,9 @@ public class TrayApplicationContext : ApplicationContext
                     if (resetVersion != Volatile.Read(ref _clipboardResetVersion) || _updatingClipboard)
                         throw new InvalidOperationException("클립보드를 초기화했거나 처리 중이므로 이전 수신 내용을 적용하지 않았습니다. 다시 복사해 보내세요.");
                     uint sequence = ClipboardReader.SequenceNumber;
-                    var excelState = await ExcelClipboardProbe.CheckAsync(_lifetime.Token);
+                    // Local-only mode must not call into Excel, even through the out-of-process COM helper.
+                    var excelState = _settings.ShareExcelClipboard
+                        ? await ExcelClipboardProbe.CheckAsync(_lifetime.Token) : null;
                     if (_lifetime.IsCancellationRequested) { completion.TrySetCanceled(); return; }
                     if (resetVersion != Volatile.Read(ref _clipboardResetVersion) || _updatingClipboard ||
                         receiveVersion != Volatile.Read(ref _clipboardReceiveVersion) || sequence != ClipboardReader.SequenceNumber)
@@ -302,7 +344,7 @@ public class TrayApplicationContext : ApplicationContext
                         if (_clipboardMonitor != null) _clipboardMonitor.ApplyReceived(content, excelState);
                         else ClipboardService.Apply(content, () =>
                             (sequence == ClipboardReader.SequenceNumber || ClipboardReader.HasReceivedClipboardFromCurrentProcess()) &&
-                            !ClipboardReader.ShouldProtectLocalClipboard(excelState));
+                            !ClipboardReader.ShouldProtectLocalClipboard(_settings.ShareExcelClipboard ? excelState : null));
                         _clipboardBroadcaster.ClearPending();
                     }
                     finally { _updatingClipboard = false; }
@@ -511,7 +553,7 @@ public class TrayApplicationContext : ApplicationContext
             "· 트레이 아이콘 더블클릭: 컴퓨터 목록\n" +
             "· 컴퓨터 더블클릭: 보내기 창 (파일·폴더를 끌어다 놓기)\n" +
             "· 탐색기 우클릭 → 보내기 → IntraDrop - 컴퓨터 이름\n" +
-            "· 텍스트·이미지 복사: 등록된 모든 컴퓨터에 자동 공유\n" +
+            "· 텍스트·이미지 자동 공유 (Excel은 트레이 메뉴에서 켤 때만 공유)\n" +
             "· 트레이 아이콘 우클릭 → 도움말: 그림으로 보는 사용법",
             AppInfo.DisplayName + " 정보", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }

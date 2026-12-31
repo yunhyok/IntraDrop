@@ -37,12 +37,15 @@ internal static class ClipboardReader
     {
         // Metadata only: querying Excel's IDataObject can disturb its menus/copy state.
         IntPtr owner = GetClipboardOwner();
-        if (owner == IntPtr.Zero || CountClipboardFormats() == 0) return false;
+        if (owner == IntPtr.Zero || !HasFormats) return false;
         return OfficeProcessName(owner) == "EXCEL";
     }
 
     public static uint SequenceNumber => GetClipboardSequenceNumber();
+    public static bool HasFormats => CountClipboardFormats() != 0;
     public static IntPtr OwnerWindow => GetClipboardOwner();
+    public static string? OwnerName => WindowProcessName(GetClipboardOwner());
+    public static bool ExcelInForeground => OfficeProcessName(GetForegroundWindow()) == "EXCEL";
 
     public static uint OwnerProcessId()
     {
@@ -90,15 +93,23 @@ internal static class ClipboardReader
     /// <summary>창을 소유한 프로세스가 Office 앱이면 대문자 프로세스 이름, 아니면 null.</summary>
     private static string? OfficeProcessName(IntPtr window)
     {
+        string? name = WindowProcessName(window);
+        return name != null && OfficeMainClasses.ContainsKey(name) ? name : null;
+    }
+
+    private static string? WindowProcessName(IntPtr window)
+    {
         if (window == IntPtr.Zero) return null;
         GetWindowThreadProcessId(window, out uint processId);
         try
         {
             using var process = Process.GetProcessById((int)processId);
-            string name = process.ProcessName.ToUpperInvariant();
-            return OfficeMainClasses.ContainsKey(name) ? name : null;
+            return process.ProcessName.ToUpperInvariant();
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { return null; } // The owner just exited.
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            return WindowClass(window) == "XLMAIN" ? "EXCEL" : null;
+        }
     }
 
     public static bool HasReceivedClipboardFromCurrentProcess()
@@ -123,8 +134,10 @@ internal static class ClipboardReader
     /// <summary>진단 로그용 상태. 클립보드를 열거나 내용을 읽지 않고, Ctrl 없는 일반 문자 키는 기록하지 않는다.</summary>
     public static string Describe()
     {
+        IntPtr opener = GetOpenClipboardWindow();
         IntPtr foreground = GetForegroundWindow();
         string text = $"owner={ProcessName(GetClipboardOwner())} formats={CountClipboardFormats()} fg={ProcessName(foreground)}";
+        if (opener != IntPtr.Zero) text += $" openBy={ProcessName(opener)}";
         if (OfficeProcessName(foreground) == null) return text;
         var info = new GuiThreadInfo { Size = Marshal.SizeOf(typeof(GuiThreadInfo)) };
         text += GetGUIThreadInfo(GetWindowThreadProcessId(foreground, out _), ref info)
@@ -152,18 +165,23 @@ internal static class ClipboardReader
             using var process = Process.GetProcessById((int)processId);
             return $"{process.ProcessName}({processId})";
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { return "pid" + processId; }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { return "pid" + processId; }
     }
 
-    public static ClipboardContent? CaptureAutomatic()
+    public static ClipboardContent? CaptureAutomatic(uint? expectedSequence = null, bool shareExcelClipboard = false)
     {
+        uint sequence = expectedSequence ?? SequenceNumber;
+        IntPtr owner = OwnerWindow;
+        bool StillCurrent() => OwnerWindow == owner && SequenceNumber == sequence;
+        if ((!shareExcelClipboard && OfficeProcessName(owner) == "EXCEL") || !StillCurrent()) return null;
         bool bitmap = false;
         string? text = null;
         if (!OpenClipboard(IntPtr.Zero))
             throw new ExternalException("클립보드를 사용 중이어서 읽을 수 없습니다.", Marshal.GetHRForLastWin32Error());
         try
         {
-            if (DeniedFormats.Any(IsClipboardFormatAvailable)) return null;
+            // Excel may have replaced a previous copy while we were opening the clipboard.
+            if (!StillCurrent() || DeniedFormats.Any(IsClipboardFormatAvailable)) return null;
             if (IsClipboardFormatAvailable(CfUnicodeText)) text = ReadUnicodeText();
             else bitmap = IsClipboardFormatAvailable(CfBitmap);
         }
@@ -173,7 +191,12 @@ internal static class ClipboardReader
         }
 
         if (text != null) return ClipboardService.Capture(new DataObject(DataFormats.UnicodeText, text));
-        if (bitmap) return ClipboardService.CaptureAutomatic(Clipboard.GetDataObject());
+        if (bitmap)
+        {
+            if (!StillCurrent()) return null;
+            var data = Clipboard.GetDataObject();
+            return StillCurrent() ? ClipboardService.CaptureAutomatic(data) : null;
+        }
         throw new InvalidOperationException("전달할 텍스트, 이미지 또는 파일·폴더가 없습니다. 앱 전용 객체나 가상 첨부 파일은 파일로 저장한 뒤 복사하세요.");
     }
 
@@ -224,6 +247,8 @@ internal static class ClipboardReader
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetClipboardOwner();
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetOpenClipboardWindow();
     [DllImport("user32.dll")]
     private static extern uint GetClipboardSequenceNumber();
     [DllImport("user32.dll")]

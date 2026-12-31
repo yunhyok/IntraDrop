@@ -5,6 +5,7 @@ param([int]$Seconds = 0, [string]$LogPath = (Join-Path $env:TEMP 'IntraDrop-clip
 Add-Type -Namespace Clip -Name Native -MemberDefinition @'
 [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
 [DllImport("user32.dll")] public static extern IntPtr GetClipboardOwner();
+[DllImport("user32.dll")] public static extern IntPtr GetOpenClipboardWindow();
 [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
 [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
 [DllImport("user32.dll")] public static extern bool GetGUIThreadInfo(uint idThread, ref GuiThreadInfo info);
@@ -55,17 +56,20 @@ function UiState {
     $info.Size = [Runtime.InteropServices.Marshal]::SizeOf([type]'Clip.Native+GuiThreadInfo')
     $guiAvailable = [Clip.Native]::GetGUIThreadInfo($thread, [ref]$info)
     $owner = [Clip.Native]::GetClipboardOwner()
+    $opener = [Clip.Native]::GetOpenClipboardWindow()
     [pscustomobject]@{
         Foreground = $foreground; ForegroundPid = $foregroundProcessId; Active = $info.Active; Focus = $info.Focus
         MenuFlags = ($info.Flags -band 0x1c); Capture = ($info.Capture -ne [IntPtr]::Zero)
         Held = Held; Owner = $owner; OwnerPid = (WindowPid $owner)
+        Opener = $opener; OpenerPid = (WindowPid $opener)
         GuiAvailable = $guiAvailable
     }
 }
 function UiKey($state) {
-    '{0:x}:{1}:{2:x}:{3}:{4:x}:{5}:{6:x}:{7}:{8}:{9:x}:{10}:{11}' -f $state.Foreground.ToInt64(),
+    '{0:x}:{1}:{2:x}:{3}:{4:x}:{5}:{6:x}:{7}:{8}:{9:x}:{10}:{11}:{12:x}:{13}' -f $state.Foreground.ToInt64(),
         $state.ForegroundPid, $state.Active.ToInt64(), (Class $state.Active), $state.Focus.ToInt64(),
-        (Class $state.Focus), $state.MenuFlags, $state.Capture, $state.Held, $state.Owner.ToInt64(), $state.OwnerPid, $state.GuiAvailable
+        (Class $state.Focus), $state.MenuFlags, $state.Capture, $state.Held, $state.Owner.ToInt64(), $state.OwnerPid, $state.GuiAvailable,
+        $state.Opener.ToInt64(), $state.OpenerPid
 }
 function Out($line) { $line; Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8 }
 $marker = [Clip.Native]::RegisterClipboardFormat('IntraDrop.ReceivedClipboard')
@@ -88,11 +92,11 @@ while ((Get-Date) -lt $until) {
         if ([Clip.Native]::IsClipboardFormatAvailable(8)) { $formats += 'image' }
         if ([Clip.Native]::IsClipboardFormatAvailable(15)) { $formats += 'files' }
         if ([Clip.Native]::IsClipboardFormatAvailable($marker)) { $formats += 'IntraDrop-received' }
-        Out ("{0:HH:mm:ss.fff} event={1} seq={2} delta={3} owner=0x{4:x}/{5} formats={6} count={7} fg=0x{8:x}/{9} active=0x{10:x}/{11} focus=0x{12:x}/{13} menu=0x{14:x} capture={15} held={16} guiAvailable={17}" -f
+        Out ("{0:HH:mm:ss.fff} event={1} seq={2} delta={3} owner=0x{4:x}/{5} formats={6} count={7} fg=0x{8:x}/{9} active=0x{10:x}/{11} focus=0x{12:x}/{13} menu=0x{14:x} capture={15} held={16} guiAvailable={17} openBy=0x{18:x}/{19}" -f
             (Get-Date), $(if ($changed -and $uiChanged) { 'clipboard+ui' } elseif ($changed) { 'clipboard' } else { 'ui' }), $seq, $delta, $ui.Owner.ToInt64(),
             (Proc $ui.Owner), ($formats -join '+'), [Clip.Native]::CountClipboardFormats(), $ui.Foreground.ToInt64(),
             (Proc $ui.Foreground), $ui.Active.ToInt64(), (Class $ui.Active), $ui.Focus.ToInt64(),
-            (Class $ui.Focus), $ui.MenuFlags, $ui.Capture, $ui.Held, $ui.GuiAvailable)
+            (Class $ui.Focus), $ui.MenuFlags, $ui.Capture, $ui.Held, $ui.GuiAvailable, $ui.Opener.ToInt64(), (Proc $ui.Opener))
         $lastUi = $uiKey
     }
     Start-Sleep -Milliseconds 20

@@ -54,8 +54,7 @@ public sealed class ExcelClipboardTests
             Assert.Throws<InvalidOperationException>(() => monitor.ApplyReceived(remote));
             Pump();
             Assert.True(ClipboardReader.HasLocalExcelCopy());
-            Assert.Single(copies);
-            Assert.Equal("fresh Excel cells", Encoding.UTF8.GetString(copies[0].Data).TrimEnd('\r', '\n'));
+            Assert.Empty(copies);
             Assert.Throws<InvalidOperationException>(() => monitor.ApplyReceived(remote));
             Assert.Equal(cut ? 2 : 1, (int)excel.CutCopyMode);
             sheet.Paste(destination);
@@ -69,9 +68,15 @@ public sealed class ExcelClipboardTests
             else Assert.Equal("fresh Excel cells", (string)source.Value2);
             excel.CutCopyMode = false;
             Pump();
+            Assert.Empty(copies);
+            // Excel can retain ownership after leaving copy mode.
+            monitor.Clear();
             Assert.False(ClipboardReader.HasLocalExcelCopy());
             monitor.ApplyReceived(remote);
             Assert.Equal("old remote value", Clipboard.GetText());
+            Clipboard.SetText("non-Excel copy");
+            Pump();
+            Assert.Equal("non-Excel copy", Encoding.UTF8.GetString(Assert.Single(copies).Data));
         }
         finally
         {
@@ -86,14 +91,16 @@ public sealed class ExcelClipboardTests
         }
     }
 
-    [Fact]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     [Trait("Category", "InteractiveExcel")]
-    public async Task OutgoingCaptureWaitsUntilExcelContextMenuCloses()
+    public async Task OnlyEnabledSharingCapturesExcelAfterTheMenuCloses(bool shareExcel)
     {
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
         {
-            try { VerifyCaptureWaitsForContextMenu(); done.SetResult(); }
+            try { VerifyCaptureWaitsForContextMenu(shareExcel); done.SetResult(); }
             catch (Exception ex) { done.SetException(ex); }
         }) { IsBackground = true };
         thread.SetApartmentState(ApartmentState.STA);
@@ -102,7 +109,7 @@ public sealed class ExcelClipboardTests
     }
 
     // Copy, then right-click a cell before the monitor's debounce timer runs, like a user reaching for Paste.
-    private static void VerifyCaptureWaitsForContextMenu()
+    private static void VerifyCaptureWaitsForContextMenu(bool shareExcel)
     {
         var excelType = Type.GetTypeFromProgID("Excel.Application", true)!;
         var original = Clipboard.GetDataObject();
@@ -128,19 +135,33 @@ public sealed class ExcelClipboardTests
 
             Clipboard.Clear();
             var copies = new List<ClipboardContent>();
-            using var monitor = new ClipboardMonitor(copies.Add, error => throw error);
+            using var monitor = new ClipboardMonitor(copies.Add, error => throw error) { ShareExcelClipboard = shareExcel };
             source.Copy();
+            Assert.True(WaitUntil(ClipboardReader.HasLocalExcelCopy, 3000), "Excel did not publish its copy.");
             Click(centerX, centerY, 0x0008, 0x0010);
             Assert.True(WaitUntil(() => ClipboardReader.HasActiveOfficeInteraction(), 3000), "The cell context menu was not detected.");
             Pump();
             Assert.Empty(copies);
+            Assert.True(ClipboardReader.HasActiveOfficeInteraction(), "The cell context menu closed during capture.");
             keybd_event(0x1B, 0, 0, UIntPtr.Zero);
             keybd_event(0x1B, 0, 2, UIntPtr.Zero);
             Assert.True(WaitUntil(() => !ClipboardReader.HasActiveOfficeInteraction(includeHeldInput: true), 3000), "The context menu did not close.");
+            if (!shareExcel)
+            {
+                Pump();
+                Assert.Empty(copies);
+                Assert.Equal(1, (int)excel.CutCopyMode);
+                // Prove that this monitor can capture a fresh copy once explicitly enabled.
+                monitor.ShareExcelClipboard = true;
+                Pump();
+                Assert.Empty(copies);
+                source.Value2 = "new opt-in copy";
+                source.Copy();
+            }
             var deadline = Environment.TickCount64 + 5000;
             while (copies.Count == 0 && Environment.TickCount64 < deadline) { Application.DoEvents(); Thread.Sleep(10); }
             Assert.Single(copies);
-            Assert.Equal("menu stays open", Encoding.UTF8.GetString(copies[0].Data).TrimEnd('\r', '\n'));
+            Assert.Equal(shareExcel ? "menu stays open" : "new opt-in copy", Encoding.UTF8.GetString(copies[0].Data).TrimEnd('\r', '\n'));
             Assert.Equal(1, (int)excel.CutCopyMode); // Reading after the menu closed kept Excel's copy mode (xlCopy).
         }
         finally

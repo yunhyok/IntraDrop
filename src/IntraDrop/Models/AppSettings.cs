@@ -24,6 +24,7 @@ public class AppSettings
     public int ConfirmThresholdMB { get; set; } = 256;
 
     public bool AutoStart { get; set; } = true;
+    public bool ShareExcelClipboard { get; set; }
     public int Port { get; set; } = 45671;
     public List<PeerInfo> Peers { get; set; } = new();
 
