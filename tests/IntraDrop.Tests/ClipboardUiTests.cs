@@ -37,7 +37,22 @@ public sealed class ClipboardUiTests
         var clipboard = menu.Items.OfType<ToolStripMenuItem>().Single(i => i.Text == "클립보드 자동 공유 중");
         Assert.Empty(clipboard.DropDownItems.Cast<ToolStripItem>());
         Assert.False(clipboard.Enabled);
+        Assert.False(menu.Items.OfType<ToolStripMenuItem>().Single(i => i.Text == "Excel 복사 내용 자동 공유(&E)").Checked);
         Assert.DoesNotContain(menu.Items.OfType<ToolStripMenuItem>(), i => i.Text?.Contains("클립보드 전달") == true);
+    });
+
+    [Fact]
+    public Task ExcelSharingIsOptInForExistingSettingsAndSurvivesRestart() => OnSta(() =>
+    {
+        var settings = System.Text.Json.JsonSerializer.Deserialize<AppSettings>("{}")!;
+        Assert.False(settings.ShareExcelClipboard);
+        settings.ShareExcelClipboard = true;
+        var saved = System.Text.Json.JsonSerializer.Serialize(settings);
+        var context = (TrayApplicationContext)RuntimeHelpers.GetUninitializedObject(typeof(TrayApplicationContext));
+        typeof(TrayApplicationContext).GetField("_settings", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(context, System.Text.Json.JsonSerializer.Deserialize<AppSettings>(saved));
+        using var menu = (ContextMenuStrip)typeof(TrayApplicationContext).GetMethod("BuildMenu", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(context, null)!;
+        Assert.True(menu.Items.OfType<ToolStripMenuItem>().Single(i => i.Text == "Excel 복사 내용 자동 공유(&E)").Checked);
     });
 
     [Fact]
@@ -554,6 +569,7 @@ public sealed class ClipboardUiTests
             var context = (TrayApplicationContext)RuntimeHelpers.GetUninitializedObject(typeof(TrayApplicationContext));
             foreach (var pair in new Dictionary<string, object>
             {
+                ["_settings"] = new AppSettings(),
                 ["_lifetime"] = lifetime, ["_sync"] = sync,
                 ["_clipboardMonitor"] = monitor, ["_clipboardBroadcaster"] = broadcaster,
             })

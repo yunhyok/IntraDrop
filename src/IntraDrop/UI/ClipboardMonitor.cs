@@ -18,11 +18,14 @@ internal sealed class ClipboardMonitor : NativeWindow, IDisposable
     // not be written or broadcast again: each rewrite takes ownership from Excel and closes open Office menus.
     private ClipboardContent? _known;
     private readonly ClipboardEchoTracker _echo = new();
+    private readonly ExcelClipboardGuard _excel = new();
     private readonly Action<string>? _echoed;
     private bool _applying;
     private bool _capturing;
     private bool _deferLogged;
     private bool _disposed;
+
+    public bool ShareExcelClipboard { get; set; }
 
     public ClipboardMonitor(Action<ClipboardContent> copied, Action<Exception> failed, Func<bool>? deferCapture = null,
         Action<string>? echoed = null)
@@ -33,6 +36,7 @@ internal sealed class ClipboardMonitor : NativeWindow, IDisposable
         _deferCapture = deferCapture ?? (() => ClipboardReader.HasActiveOfficeInteraction(includeHeldInput: true));
         // Ignore the clipboard already present when the app starts.
         _sequence = GetClipboardSequenceNumber();
+        _excel.Observe(_sequence, ClipboardReader.OwnerName, ClipboardReader.ExcelInForeground);
         CreateHandle(new CreateParams { Parent = new IntPtr(-3) });
         if (!AddClipboardFormatListener(Handle))
         {
@@ -50,9 +54,8 @@ internal sealed class ClipboardMonitor : NativeWindow, IDisposable
         if (message.Msg == 0x031D && !_disposed)
         {
             uint sequence = GetClipboardSequenceNumber();
-            ObserveCopy(sequence);
             ClipboardLog.Write($"update seq={sequence} own={sequence == _sequence} applying={_applying} {ClipboardReader.Describe()}");
-            if (!_applying && sequence != _sequence)
+            if (!_applying && sequence != _sequence && !SkipLocalCopy(sequence))
             {
                 _attempts = 0;
                 _timer.Stop();
@@ -67,7 +70,7 @@ internal sealed class ClipboardMonitor : NativeWindow, IDisposable
         _timer.Stop();
         uint sequence = GetClipboardSequenceNumber();
         if (_disposed || _applying || _capturing || sequence == _sequence) return;
-        ObserveCopy(sequence);
+        if (SkipLocalCopy(sequence)) return;
         // Office 가 메뉴·편집·드래그·키 조작 중이면 클립보드를 열지 않는다. 열면 Excel 의 지연 렌더가 팝업을 닫고,
         // 그동안 클립보드를 쥐고 있어 Excel 의 다음 복사가 실패한다. 조작이 끝난 뒤 한 번만 읽는다.
         if (_deferCapture())
@@ -84,12 +87,12 @@ internal sealed class ClipboardMonitor : NativeWindow, IDisposable
         try
         {
             _capturing = true;
-            content = ClipboardReader.CaptureAutomatic();
+            content = ClipboardReader.CaptureAutomatic(sequence, ShareExcelClipboard);
         }
         catch (ExternalException ex)
         {
             if (resetVersion != _resetVersion) return;
-            if (++_attempts < 10) { ClipboardLog.Write($"capture retry {_attempts}: {ex.Message}"); _timer.Start(); return; }
+            if (++_attempts < 10) { ClipboardLog.Write($"capture retry {_attempts}: {ex.Message} {ClipboardReader.Describe()}"); _timer.Start(); return; }
             ClipboardLog.Write($"capture failed: {ex.Message} {ClipboardReader.Describe()}");
             _failed(ex);
         }
@@ -117,6 +120,12 @@ internal sealed class ClipboardMonitor : NativeWindow, IDisposable
             return;
         }
         _sequence = afterCapture;
+        // A clipboard provider can pump menu clicks while rendering the old copy.
+        if (!ShareExcelClipboard && _excel.IsLocal(sequence))
+        {
+            content = null;
+            skipped = "Excel local only";
+        }
         _known = content;
         var echo = content == null ? ClipboardEcho.None : _echo.Classify(content, sequence, owner, background);
         if (content == null)
@@ -137,11 +146,23 @@ internal sealed class ClipboardMonitor : NativeWindow, IDisposable
         }
     }
 
-    private void ObserveCopy(uint sequence)
+    private bool SkipLocalCopy(uint sequence)
     {
+        string? name = ClipboardReader.OwnerName;
         uint owner = ClipboardReader.OwnerProcessId();
         bool foreground = !ClipboardReader.OwnerIsBackgroundProcess();
-        if (sequence == GetClipboardSequenceNumber()) _echo.Observe(sequence, owner, foreground);
+        bool excelForeground = ClipboardReader.ExcelInForeground;
+        if (sequence != GetClipboardSequenceNumber()) return false;
+        _echo.Observe(sequence, owner, foreground);
+        if (!_excel.Observe(sequence, name, excelForeground) || ShareExcelClipboard) return false;
+
+        // Consume this update without opening the clipboard, even after Ctrl is released or focus moves.
+        _timer.Stop();
+        _sequence = sequence;
+        _known = null;
+        _deferLogged = false;
+        ClipboardLog.Write($"capture skipped seq={sequence}: Excel local only");
+        return true;
     }
 
     public void Clear()
@@ -157,6 +178,7 @@ internal sealed class ClipboardMonitor : NativeWindow, IDisposable
         {
             Clipboard.Clear();
             _sequence = GetClipboardSequenceNumber();
+            _excel.Clear();
             _known = null;
             _echo.Clear();
             _attempts = 0;
@@ -174,9 +196,12 @@ internal sealed class ClipboardMonitor : NativeWindow, IDisposable
     public void ApplyReceived(ClipboardContent content, ExcelClipboardState? excelState = null)
     {
         uint sequence = GetClipboardSequenceNumber();
+        bool Protected() => (!ShareExcelClipboard && _excel.IsLocal(sequence) &&
+            ClipboardReader.OwnerWindow != IntPtr.Zero && ClipboardReader.HasFormats) ||
+            ClipboardReader.ShouldProtectLocalClipboard(ShareExcelClipboard ? excelState : null);
         string? refusal = _capturing ? "reading a local copy" : _applying ? "another apply in progress"
             : sequence != _sequence ? "local copy not captured yet"
-            : ClipboardReader.ShouldProtectLocalClipboard(excelState) ? "Office protection" : null;
+            : Protected() ? "Office protection" : null;
         if (refusal != null)
         {
             ClipboardLog.Write($"receive refused ({refusal}) {ClipboardLog.Summary(content)} seq={sequence} {ClipboardReader.Describe()}");
@@ -197,7 +222,7 @@ internal sealed class ClipboardMonitor : NativeWindow, IDisposable
             // OleSetClipboard may succeed before OleFlushClipboard needs a retry.
             ClipboardService.Apply(content, () =>
                 (GetClipboardSequenceNumber() == sequence || ClipboardReader.HasReceivedClipboardFromCurrentProcess()) &&
-                !ClipboardReader.ShouldProtectLocalClipboard(excelState));
+                !Protected());
             applied = true;
         }
         finally
@@ -206,6 +231,7 @@ internal sealed class ClipboardMonitor : NativeWindow, IDisposable
             if (applied)
             {
                 _sequence = GetClipboardSequenceNumber();
+                _excel.Clear();
                 _known = content;
                 _echo.Applied(content);
                 ClipboardLog.Write($"applied {ClipboardLog.Summary(content)} seq={_sequence}");
